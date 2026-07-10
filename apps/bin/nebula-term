@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# nebula-term — эмулятор терминала Nebula OS (на базе VTE).
+# Вкладки (Ctrl+Shift+T / Ctrl+Shift+W), копирование/вставка
+# (Ctrl+Shift+C / Ctrl+Shift+V), масштаб шрифта (Ctrl +/-).
+
+import os
+import signal
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Vte", "2.91")
+from gi.repository import Gtk, Gdk, GLib, Vte, Pango
+
+PALETTE_HEX = [
+    "#20233a", "#e05f65", "#78dba9", "#f0c674",
+    "#7aa2f7", "#b48eff", "#6ad0d6", "#d6d9ea",
+    "#3b4270", "#ff7a80", "#95ecbf", "#ffd98c",
+    "#96baff", "#cfaaff", "#8ce8ee", "#f2f3fb",
+]
+
+
+def rgba(hex_color):
+    c = Gdk.RGBA()
+    c.parse(hex_color)
+    return c
+
+
+class TerminalWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Терминал")
+        self.set_default_size(820, 520)
+        self.font_scale = 1.0
+
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        self.add(self.notebook)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", Gtk.main_quit)
+        self.new_tab()
+
+    def new_tab(self):
+        term = Vte.Terminal()
+        term.set_font(Pango.FontDescription("Monospace 11"))
+        term.set_font_scale(self.font_scale)
+        term.set_scrollback_lines(10000)
+        term.set_colors(rgba("#d6d9ea"), rgba("#12141f"),
+                        [rgba(h) for h in PALETTE_HEX])
+        term.connect("child-exited", self.on_child_exited)
+        term.connect("window-title-changed", self.on_title_changed)
+
+        shell = os.environ.get("SHELL", "/bin/bash")
+        term.spawn_async(
+            Vte.PtyFlags.DEFAULT, GLib.get_home_dir(), [shell], None,
+            GLib.SpawnFlags.DEFAULT, None, None, -1, None, None, None)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(term)
+        label = Gtk.Label(label="Терминал")
+        page = self.notebook.append_page(scroll, label)
+        self.notebook.show_all()
+        self.notebook.set_current_page(page)
+        term.grab_focus()
+
+    def current_term(self):
+        page = self.notebook.get_nth_page(self.notebook.get_current_page())
+        if page is None:
+            return None
+        return page.get_child()
+
+    def close_tab(self):
+        page = self.notebook.get_current_page()
+        if page >= 0:
+            self.notebook.remove_page(page)
+        if self.notebook.get_n_pages() == 0:
+            Gtk.main_quit()
+
+    def on_child_exited(self, term, _status):
+        for i in range(self.notebook.get_n_pages()):
+            page = self.notebook.get_nth_page(i)
+            if page.get_child() is term:
+                self.notebook.remove_page(i)
+                break
+        if self.notebook.get_n_pages() == 0:
+            Gtk.main_quit()
+
+    def on_title_changed(self, term):
+        title = term.get_window_title() or "Терминал"
+        for i in range(self.notebook.get_n_pages()):
+            page = self.notebook.get_nth_page(i)
+            if page.get_child() is term:
+                self.notebook.set_tab_label_text(page, title[:24])
+        if term is self.current_term():
+            self.set_title(title)
+
+    def set_scale(self, scale):
+        self.font_scale = max(0.5, min(3.0, scale))
+        for i in range(self.notebook.get_n_pages()):
+            self.notebook.get_nth_page(i).get_child() \
+                .set_font_scale(self.font_scale)
+
+    def on_key(self, _w, event):
+        ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
+        shift = event.state & Gdk.ModifierType.SHIFT_MASK
+        key = Gdk.keyval_to_lower(event.keyval)
+        term = self.current_term()
+        if ctrl and shift and key == Gdk.KEY_t:
+            self.new_tab()
+            return True
+        if ctrl and shift and key == Gdk.KEY_w:
+            self.close_tab()
+            return True
+        if ctrl and shift and key == Gdk.KEY_c and term:
+            term.copy_clipboard_format(Vte.Format.TEXT)
+            return True
+        if ctrl and shift and key == Gdk.KEY_v and term:
+            term.paste_clipboard()
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_plus, Gdk.KEY_equal):
+            self.set_scale(self.font_scale + 0.1)
+            return True
+        if ctrl and event.keyval == Gdk.KEY_minus:
+            self.set_scale(self.font_scale - 0.1)
+            return True
+        if ctrl and event.keyval == Gdk.KEY_0:
+            self.set_scale(1.0)
+            return True
+        return False
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    win = TerminalWindow()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

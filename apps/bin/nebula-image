@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# nebula-image — просмотрщик изображений Nebula OS.
+# Масштабирование под окно, листание файлов каталога (←/→).
+
+import os
+import signal
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
+
+
+class ImageWindow(Gtk.Window):
+    def __init__(self, path=None):
+        super().__init__(title="Просмотр изображений")
+        self.set_default_size(900, 640)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.pixbuf = None
+        self.path = None
+        self.siblings = []
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(vbox)
+
+        bar = Gtk.Box(spacing=4)
+        bar.set_margin_top(4)
+        bar.set_margin_bottom(4)
+        bar.set_margin_start(6)
+        for icon, tip, cb in (
+            ("document-open", "Открыть", self.on_open),
+            ("go-previous", "Предыдущее (←)", lambda *_: self.step(-1)),
+            ("go-next", "Следующее (→)", lambda *_: self.step(1)),
+        ):
+            b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            bar.pack_start(b, False, False, 0)
+        self.info = Gtk.Label(label="")
+        bar.pack_end(self.info, False, False, 8)
+        vbox.pack_start(bar, False, False, 0)
+
+        self.image = Gtk.Image()
+        event_box = Gtk.EventBox()
+        event_box.add(self.image)
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(event_box)
+        vbox.pack_start(scroll, True, True, 0)
+
+        self.connect("destroy", Gtk.main_quit)
+        self.connect("key-press-event", self.on_key)
+        self.connect("size-allocate", lambda *_: self.rescale())
+
+        if path:
+            self.load(path)
+
+    def load(self, path):
+        try:
+            self.pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+        except GLib.Error:
+            self.info.set_text("Не удалось открыть файл")
+            return
+        self.path = os.path.abspath(path)
+        directory = os.path.dirname(self.path)
+        self.siblings = sorted(
+            os.path.join(directory, f) for f in os.listdir(directory)
+            if f.lower().endswith(EXTENSIONS))
+        self.set_title(f"{os.path.basename(path)} — Просмотр изображений")
+        self.rescale()
+
+    def rescale(self):
+        if not self.pixbuf:
+            return
+        alloc = self.get_allocation()
+        max_w = max(alloc.width - 20, 100)
+        max_h = max(alloc.height - 80, 100)
+        w, h = self.pixbuf.get_width(), self.pixbuf.get_height()
+        scale = min(max_w / w, max_h / h, 1.0)
+        new_w, new_h = max(int(w * scale), 1), max(int(h * scale), 1)
+        if (self.image.get_pixbuf() is None or
+                self.image.get_pixbuf().get_width() != new_w or
+                self.image.get_pixbuf().get_height() != new_h):
+            scaled = self.pixbuf.scale_simple(
+                new_w, new_h, GdkPixbuf.InterpType.BILINEAR)
+            self.image.set_from_pixbuf(scaled)
+        self.info.set_text(f"{w}×{h}  •  {int(scale * 100)}%")
+
+    def step(self, delta):
+        if not self.path or not self.siblings:
+            return
+        try:
+            i = self.siblings.index(self.path)
+        except ValueError:
+            return
+        self.load(self.siblings[(i + delta) % len(self.siblings)])
+
+    def on_open(self, _b):
+        dialog = Gtk.FileChooserDialog(
+            title="Открыть изображение", parent=self,
+            action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                           Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        f = Gtk.FileFilter()
+        f.set_name("Изображения")
+        for ext in EXTENSIONS:
+            f.add_pattern("*" + ext)
+        dialog.add_filter(f)
+        if dialog.run() == Gtk.ResponseType.OK:
+            self.load(dialog.get_filename())
+        dialog.destroy()
+
+    def on_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Left:
+            self.step(-1)
+            return True
+        if event.keyval == Gdk.KEY_Right:
+            self.step(1)
+            return True
+        if event.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        return False
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    win = ImageWindow(path)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

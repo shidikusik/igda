@@ -1,0 +1,29 @@
+# Экспериментальная сборка ISO-образа Nebula OS в GitHub Actions.
+# Запускается вручную (workflow_dispatch); готовый ISO прикрепляется
+# как артефакт сборки.
+name: Build Nebula OS ISO
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install live-build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y live-build debootstrap
+
+      - name: Build ISO
+        run: sudo ./build.sh --native
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nebula-os-iso
+          path: dist/*.iso
+          retention-days: 14

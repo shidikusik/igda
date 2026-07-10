@@ -1,2 +1,26 @@
 node_modules/
 .DS_Store
+
+# Артефакты сборки Nebula OS
+de/wm/nebula-wm
+dist/
+*.iso
+
+# Рабочие каталоги live-build
+iso/.build/
+iso/cache/
+iso/chroot/
+iso/chroot.files
+iso/chroot.packages.*
+iso/binary/
+iso/binary.modified_timestamps
+iso/local/
+iso/live-image-*
+iso/config/includes.chroot/usr/src/igda/
+iso/config/bootstrap
+iso/config/chroot
+iso/config/common
+iso/config/binary
+iso/config/source
+__pycache__/
+*.pyc

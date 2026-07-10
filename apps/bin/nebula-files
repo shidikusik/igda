@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+# nebula-files — файловый менеджер Nebula OS.
+# Навигация, открытие файлов, создание папок, удаление в корзину,
+# переименование, показ скрытых файлов.
+
+import datetime
+import os
+import signal
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, Gio, GLib
+
+PLACES = [
+    ("Домашняя папка", "user-home", GLib.get_home_dir()),
+    ("Документы", "folder-documents",
+     GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)),
+    ("Загрузки", "folder-download",
+     GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)),
+    ("Изображения", "folder-pictures",
+     GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)),
+    ("Музыка", "folder-music",
+     GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_MUSIC)),
+    ("Корень системы", "drive-harddisk", "/"),
+]
+
+
+def human_size(n):
+    for unit in ("Б", "КиБ", "МиБ", "ГиБ", "ТиБ"):
+        if n < 1024 or unit == "ТиБ":
+            return f"{n:.0f} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+class FilesWindow(Gtk.Window):
+    COL_ICON, COL_NAME, COL_SIZE, COL_MTIME, COL_IS_DIR = range(5)
+
+    def __init__(self):
+        super().__init__(title="Файлы")
+        self.set_default_size(860, 560)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.show_hidden = False
+        self.history = []
+        self.cwd = GLib.get_home_dir()
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(vbox)
+
+        vbox.pack_start(self.build_toolbar(), False, False, 0)
+
+        paned = Gtk.Paned()
+        vbox.pack_start(paned, True, True, 0)
+
+        paned.pack1(self.build_sidebar(), False, False)
+        paned.pack2(self.build_view(), True, False)
+        paned.set_position(200)
+
+        self.statusbar = Gtk.Statusbar()
+        vbox.pack_end(self.statusbar, False, False, 0)
+
+        self.connect("destroy", Gtk.main_quit)
+        self.load_dir(self.cwd, push_history=False)
+
+    # --- интерфейс -----------------------------------------------------------
+    def build_toolbar(self):
+        bar = Gtk.Box(spacing=4)
+        bar.set_margin_top(4)
+        bar.set_margin_bottom(4)
+        bar.set_margin_start(6)
+        bar.set_margin_end(6)
+
+        def tool(icon, tip, cb):
+            b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            bar.pack_start(b, False, False, 0)
+            return b
+
+        tool("go-previous", "Назад", self.on_back)
+        tool("go-up", "Вверх", self.on_up)
+        tool("go-home", "Домой",
+             lambda *_: self.load_dir(GLib.get_home_dir()))
+
+        self.address = Gtk.Entry()
+        self.address.connect("activate", self.on_address)
+        bar.pack_start(self.address, True, True, 6)
+
+        tool("folder-new", "Создать папку", self.on_new_folder)
+        tool("user-trash", "Удалить в корзину", self.on_delete)
+
+        hidden = Gtk.ToggleButton()
+        hidden.set_image(Gtk.Image.new_from_icon_name(
+            "view-reveal-symbolic", Gtk.IconSize.BUTTON))
+        hidden.set_tooltip_text("Показывать скрытые файлы")
+        hidden.connect("toggled", self.on_hidden_toggle)
+        bar.pack_start(hidden, False, False, 0)
+        return bar
+
+    def build_sidebar(self):
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        for name, icon, path in PLACES:
+            if not path or not os.path.isdir(path):
+                continue
+            row = Gtk.ListBoxRow()
+            row.place_path = path
+            box = Gtk.Box(spacing=8)
+            box.set_margin_top(6)
+            box.set_margin_bottom(6)
+            box.set_margin_start(10)
+            box.pack_start(Gtk.Image.new_from_icon_name(
+                icon, Gtk.IconSize.MENU), False, False, 0)
+            box.pack_start(Gtk.Label(label=name, xalign=0), True, True, 0)
+            row.add(box)
+            listbox.add(row)
+        listbox.connect("row-activated",
+                        lambda _l, row: self.load_dir(row.place_path))
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(listbox)
+        return scroll
+
+    def build_view(self):
+        self.store = Gtk.ListStore(str, str, str, str, bool)
+        self.view = Gtk.TreeView(model=self.store)
+        self.view.set_headers_visible(True)
+        self.view.connect("row-activated", self.on_row_activated)
+
+        col = Gtk.TreeViewColumn("Имя")
+        icon_cell = Gtk.CellRendererPixbuf()
+        name_cell = Gtk.CellRendererText()
+        name_cell.set_property("editable", True)
+        name_cell.connect("edited", self.on_renamed)
+        col.pack_start(icon_cell, False)
+        col.pack_start(name_cell, True)
+        col.add_attribute(icon_cell, "icon-name", self.COL_ICON)
+        col.add_attribute(name_cell, "text", self.COL_NAME)
+        col.set_expand(True)
+        col.set_sort_column_id(self.COL_NAME)
+        self.view.append_column(col)
+
+        for title, idx in (("Размер", self.COL_SIZE),
+                           ("Изменён", self.COL_MTIME)):
+            cell = Gtk.CellRendererText()
+            c = Gtk.TreeViewColumn(title, cell, text=idx)
+            c.set_min_width(110)
+            self.view.append_column(c)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(self.view)
+        return scroll
+
+    # --- загрузка каталога ----------------------------------------------------
+    def load_dir(self, path, push_history=True):
+        path = os.path.abspath(path)
+        if not os.path.isdir(path):
+            return
+        try:
+            entries = os.listdir(path)
+        except PermissionError:
+            self.status(f"Нет доступа к {path}")
+            return
+        if push_history and path != self.cwd:
+            self.history.append(self.cwd)
+        self.cwd = path
+        self.address.set_text(path)
+        self.set_title(f"Файлы — {os.path.basename(path) or '/'}")
+
+        if not self.show_hidden:
+            entries = [e for e in entries if not e.startswith(".")]
+        dirs = sorted((e for e in entries
+                       if os.path.isdir(os.path.join(path, e))),
+                      key=str.lower)
+        files = sorted((e for e in entries
+                        if not os.path.isdir(os.path.join(path, e))),
+                       key=str.lower)
+
+        self.store.clear()
+        for name in dirs:
+            self.store.append(["folder", name, "—",
+                               self.mtime(os.path.join(path, name)), True])
+        for name in files:
+            full = os.path.join(path, name)
+            icon = self.icon_for(full)
+            try:
+                size = human_size(os.path.getsize(full))
+            except OSError:
+                size = "?"
+            self.store.append([icon, name, size, self.mtime(full), False])
+        self.status(f"{len(dirs)} папок, {len(files)} файлов")
+
+    def icon_for(self, path):
+        ctype, _ = Gio.content_type_guess(path, None)
+        icon = Gio.content_type_get_icon(ctype)
+        theme = Gtk.IconTheme.get_default()
+        for name in icon.get_names():
+            if theme.has_icon(name):
+                return name
+        return "text-x-generic"
+
+    @staticmethod
+    def mtime(path):
+        try:
+            t = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+            return t.strftime("%d.%m.%Y %H:%M")
+        except OSError:
+            return "?"
+
+    def status(self, text):
+        ctx = self.statusbar.get_context_id("main")
+        self.statusbar.pop(ctx)
+        self.statusbar.push(ctx, text)
+
+    def selected_path(self):
+        model, it = self.view.get_selection().get_selected()
+        if it is None:
+            return None
+        return os.path.join(self.cwd, model[it][self.COL_NAME])
+
+    # --- действия --------------------------------------------------------------
+    def on_row_activated(self, _view, tree_path, _col):
+        row = self.store[tree_path]
+        full = os.path.join(self.cwd, row[self.COL_NAME])
+        if row[self.COL_IS_DIR]:
+            self.load_dir(full)
+        else:
+            f = Gio.File.new_for_path(full)
+            try:
+                Gio.AppInfo.launch_default_for_uri(f.get_uri(), None)
+            except GLib.Error as e:
+                self.status(f"Не удалось открыть: {e.message}")
+
+    def on_back(self, _b):
+        if self.history:
+            self.load_dir(self.history.pop(), push_history=False)
+
+    def on_up(self, _b):
+        self.load_dir(os.path.dirname(self.cwd))
+
+    def on_address(self, entry):
+        self.load_dir(entry.get_text())
+
+    def on_hidden_toggle(self, button):
+        self.show_hidden = button.get_active()
+        self.load_dir(self.cwd, push_history=False)
+
+    def on_new_folder(self, _b):
+        dialog = Gtk.Dialog(title="Новая папка", transient_for=self, flags=0)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                           Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        entry = Gtk.Entry(text="Новая папка")
+        entry.set_activates_default(True)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        dialog.get_content_area().pack_start(entry, True, True, 12)
+        dialog.show_all()
+        if dialog.run() == Gtk.ResponseType.OK:
+            name = entry.get_text().strip()
+            if name:
+                try:
+                    os.makedirs(os.path.join(self.cwd, name), exist_ok=False)
+                    self.load_dir(self.cwd, push_history=False)
+                except OSError as e:
+                    self.status(str(e))
+        dialog.destroy()
+
+    def on_delete(self, _b):
+        path = self.selected_path()
+        if not path:
+            return
+        f = Gio.File.new_for_path(path)
+        try:
+            f.trash(None)
+            self.status(f"«{os.path.basename(path)}» перемещён в корзину")
+        except GLib.Error as e:
+            self.status(f"Не удалось удалить: {e.message}")
+        self.load_dir(self.cwd, push_history=False)
+
+    def on_renamed(self, _cell, tree_path, new_name):
+        row = self.store[tree_path]
+        old = os.path.join(self.cwd, row[self.COL_NAME])
+        new = os.path.join(self.cwd, new_name.strip())
+        if new_name.strip() and new != old:
+            try:
+                os.rename(old, new)
+            except OSError as e:
+                self.status(str(e))
+        self.load_dir(self.cwd, push_history=False)
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    win = FilesWindow()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

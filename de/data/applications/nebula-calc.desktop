@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Name[ru]=Калькулятор
+Comment=Nebula calculator
+Comment[ru]=Калькулятор Nebula
+Exec=nebula-calc
+Icon=accessories-calculator
+Categories=Utility;Calculator;Core;
+Terminal=false
+StartupNotify=false

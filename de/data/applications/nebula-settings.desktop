@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Name[ru]=Настройки
+Comment=Nebula desktop settings
+Comment[ru]=Настройки рабочей среды Nebula
+Exec=nebula-settings
+Icon=preferences-system
+Categories=Settings;DesktopSettings;Core;
+Terminal=false
+StartupNotify=false

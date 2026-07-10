@@ -1,0 +1,45 @@
+# Nebula OS — пакеты живой системы
+
+# Графический стек
+xserver-xorg
+xinit
+x11-xserver-utils
+lightdm
+lightdm-gtk-greeter
+
+# Зависимости рабочей среды Nebula и её приложений
+python3
+python3-gi
+python3-gi-cairo
+python3-xlib
+gir1.2-gtk-3.0
+gir1.2-vte-2.91
+gir1.2-gtksource-4
+gir1.2-gdkpixbuf-2.0
+feh
+
+# Инструменты для сборки Nebula внутри chroot (см. hook 0100)
+build-essential
+libx11-dev
+
+# Темы, значки, шрифты
+adwaita-icon-theme
+gnome-themes-extra
+fonts-dejavu
+fonts-noto-color-emoji
+
+# Сеть и звук
+network-manager
+network-manager-gnome
+pulseaudio
+pavucontrol
+alsa-utils
+
+# Браузер и базовые утилиты
+firefox-esr
+sudo
+nano
+htop
+less
+curl
+unzip

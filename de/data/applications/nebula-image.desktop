@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Image Viewer
+Name[ru]=Просмотр изображений
+Comment=Nebula image viewer
+Comment[ru]=Просмотрщик изображений Nebula
+Exec=nebula-image %f
+Icon=image-x-generic
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;
+Categories=Graphics;Viewer;Core;
+Terminal=false
+StartupNotify=false

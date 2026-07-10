@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Name[ru]=Терминал
+Comment=Nebula terminal emulator
+Comment[ru]=Эмулятор терминала Nebula
+Exec=nebula-term
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;Core;
+Terminal=false
+StartupNotify=false

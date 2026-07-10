@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# nebula-settings — настройки рабочей среды Nebula (Nebula OS).
+# Обои, светлая/тёмная тема и сведения о системе.
+
+import configparser
+import os
+import platform
+import signal
+import subprocess
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GdkPixbuf
+
+CONFIG_DIR = os.path.expanduser("~/.config/nebula")
+GTK3_INI = os.path.expanduser("~/.config/gtk-3.0/settings.ini")
+WALLPAPER_LINK = os.path.join(CONFIG_DIR, "wallpaper")
+DEFAULT_WALLPAPER = "/usr/share/nebula/wallpapers/nebula-default.png"
+
+
+def read_meminfo():
+    total = avail = 0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1]) // 1024
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return total, avail
+
+
+def os_pretty_name():
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "Nebula OS"
+
+
+class SettingsWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Настройки Nebula")
+        self.set_default_size(560, 440)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        notebook = Gtk.Notebook()
+        self.add(notebook)
+
+        notebook.append_page(self.appearance_page(),
+                             Gtk.Label(label="Оформление"))
+        notebook.append_page(self.wallpaper_page(),
+                             Gtk.Label(label="Обои"))
+        notebook.append_page(self.about_page(),
+                             Gtk.Label(label="О системе"))
+
+        self.connect("destroy", Gtk.main_quit)
+
+    # --- Оформление ---------------------------------------------------------
+    def appearance_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
+
+        row = Gtk.Box(spacing=12)
+        row.pack_start(Gtk.Label(label="Тёмная тема приложений"), False, False, 0)
+        switch = Gtk.Switch()
+        switch.set_active(self.dark_enabled())
+        switch.connect("notify::active", self.on_dark_toggle)
+        row.pack_end(switch, False, False, 0)
+        page.pack_start(row, False, False, 0)
+
+        note = Gtk.Label(
+            label="Тема применяется к новым окнам приложений.\n"
+                  "Уже открытые программы нужно перезапустить.")
+        note.set_xalign(0)
+        note.get_style_context().add_class("dim-label")
+        page.pack_start(note, False, False, 0)
+        return page
+
+    def dark_enabled(self):
+        cp = configparser.ConfigParser()
+        cp.read(GTK3_INI)
+        return cp.getboolean("Settings", "gtk-application-prefer-dark-theme",
+                             fallback=True)
+
+    def on_dark_toggle(self, switch, _pspec):
+        cp = configparser.ConfigParser()
+        cp.read(GTK3_INI)
+        if not cp.has_section("Settings"):
+            cp.add_section("Settings")
+        cp.set("Settings", "gtk-application-prefer-dark-theme",
+               "true" if switch.get_active() else "false")
+        os.makedirs(os.path.dirname(GTK3_INI), exist_ok=True)
+        with open(GTK3_INI, "w") as f:
+            cp.write(f)
+
+    # --- Обои ----------------------------------------------------------------
+    def wallpaper_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
+
+        self.preview = Gtk.Image()
+        self.update_preview(self.current_wallpaper())
+        page.pack_start(self.preview, True, True, 0)
+
+        chooser = Gtk.FileChooserButton(title="Выберите изображение")
+        img_filter = Gtk.FileFilter()
+        img_filter.set_name("Изображения")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            img_filter.add_pattern(pat)
+        chooser.add_filter(img_filter)
+        chooser.connect("file-set", self.on_wallpaper_chosen)
+        page.pack_start(chooser, False, False, 0)
+
+        reset = Gtk.Button(label="Вернуть обои Nebula по умолчанию")
+        reset.connect("clicked",
+                      lambda *_: self.apply_wallpaper(DEFAULT_WALLPAPER))
+        page.pack_start(reset, False, False, 0)
+        return page
+
+    def current_wallpaper(self):
+        if os.path.exists(WALLPAPER_LINK):
+            try:
+                with open(WALLPAPER_LINK) as f:
+                    path = f.read().strip()
+                if os.path.exists(path):
+                    return path
+            except OSError:
+                pass
+        return DEFAULT_WALLPAPER
+
+    def update_preview(self, path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 420, 240, True)
+            self.preview.set_from_pixbuf(pb)
+        except Exception:
+            self.preview.set_from_icon_name("image-missing",
+                                            Gtk.IconSize.DIALOG)
+
+    def on_wallpaper_chosen(self, chooser):
+        path = chooser.get_filename()
+        if path:
+            self.apply_wallpaper(path)
+
+    def apply_wallpaper(self, path):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(WALLPAPER_LINK, "w") as f:
+            f.write(path + "\n")
+        subprocess.Popen(["feh", "--no-fehbg", "--bg-fill", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.update_preview(path)
+
+    # --- О системе ------------------------------------------------------------
+    def about_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.set_margin_top(24)
+        page.set_margin_bottom(24)
+        page.set_margin_start(24)
+        page.set_margin_end(24)
+
+        logo = Gtk.Label()
+        logo.set_markup('<span size="30000" weight="bold">⬡ Nebula OS</span>')
+        page.pack_start(logo, False, False, 6)
+
+        uname = platform.uname()
+        total, avail = read_meminfo()
+        rows = [
+            ("Система", os_pretty_name()),
+            ("Рабочая среда", "Nebula Desktop 1.0"),
+            ("Ядро", f"{uname.system} {uname.release}"),
+            ("Архитектура", uname.machine),
+            ("Имя узла", uname.node),
+            ("Память", f"{avail} МиБ свободно из {total} МиБ"),
+        ]
+        grid = Gtk.Grid(column_spacing=18, row_spacing=6)
+        grid.set_halign(Gtk.Align.CENTER)
+        for i, (key, value) in enumerate(rows):
+            k = Gtk.Label(label=key)
+            k.set_xalign(1)
+            k.get_style_context().add_class("dim-label")
+            v = Gtk.Label(label=value)
+            v.set_xalign(0)
+            v.set_selectable(True)
+            grid.attach(k, 0, i, 1, 1)
+            grid.attach(v, 1, i, 1, 1)
+        page.pack_start(grid, False, False, 6)
+        return page
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    win = SettingsWindow()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

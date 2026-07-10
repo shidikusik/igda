@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Nebula
+Comment=Nebula Desktop — рабочая среда Nebula OS
+Exec=nebula-session
+TryExec=nebula-session
+DesktopNames=Nebula

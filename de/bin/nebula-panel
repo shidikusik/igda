@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# nebula-panel — панель рабочей среды Nebula (Nebula OS).
+# Кнопка "Приложения", таскбар открытых окон, часы и меню питания.
+# Таскбар общается с nebula-wm напрямую по EWMH через python-xlib.
+
+import os
+import signal
+import subprocess
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+from Xlib import display as xdisplay, X, Xatom
+
+PANEL_HEIGHT = 36
+
+CSS = b"""
+window#nebula-panel {
+    background-color: rgba(18, 20, 31, 0.97);
+}
+#nebula-panel button {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    box-shadow: none;
+    color: #d6d9ea;
+    padding: 2px 10px;
+    margin: 2px 1px;
+    font-size: 13px;
+}
+#nebula-panel button:hover {
+    background: rgba(124, 92, 255, 0.25);
+}
+#nebula-panel button.apps-button {
+    color: #ffffff;
+    font-weight: bold;
+    background: rgba(124, 92, 255, 0.55);
+}
+#nebula-panel button.apps-button:hover {
+    background: rgba(124, 92, 255, 0.8);
+}
+#nebula-panel button.task-active {
+    background: rgba(124, 92, 255, 0.35);
+    color: #ffffff;
+}
+#nebula-panel button.task-hidden {
+    color: #7b7f9c;
+    font-style: italic;
+}
+#nebula-panel label.clock {
+    color: #f2f3fb;
+    font-weight: bold;
+    padding: 0 10px;
+}
+"""
+
+
+class Ewmh:
+    """Мини-обёртка над EWMH для общения с nebula-wm."""
+
+    def __init__(self):
+        self.d = xdisplay.Display()
+        self.root = self.d.screen().root
+        self.NET_CLIENT_LIST = self.d.intern_atom("_NET_CLIENT_LIST")
+        self.NET_ACTIVE_WINDOW = self.d.intern_atom("_NET_ACTIVE_WINDOW")
+        self.NET_WM_NAME = self.d.intern_atom("_NET_WM_NAME")
+        self.NET_WM_STATE = self.d.intern_atom("_NET_WM_STATE")
+        self.NET_WM_STATE_HIDDEN = self.d.intern_atom("_NET_WM_STATE_HIDDEN")
+        self.WM_CHANGE_STATE = self.d.intern_atom("WM_CHANGE_STATE")
+        self.UTF8_STRING = self.d.intern_atom("UTF8_STRING")
+
+    def _prop(self, win, atom, prop_type):
+        try:
+            r = win.get_full_property(atom, prop_type)
+            return r.value if r else None
+        except Exception:
+            return None
+
+    def client_list(self):
+        v = self._prop(self.root, self.NET_CLIENT_LIST, Xatom.WINDOW)
+        return list(v) if v is not None else []
+
+    def active_window(self):
+        v = self._prop(self.root, self.NET_ACTIVE_WINDOW, Xatom.WINDOW)
+        return int(v[0]) if v is not None and len(v) else 0
+
+    def window_title(self, wid):
+        try:
+            win = self.d.create_resource_object("window", wid)
+            v = self._prop(win, self.NET_WM_NAME, self.UTF8_STRING)
+            if v:
+                return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+            v = self._prop(win, Xatom.WM_NAME, Xatom.STRING)
+            if v:
+                return v.decode("latin-1", "replace") if isinstance(v, bytes) else str(v)
+        except Exception:
+            pass
+        return "Без имени"
+
+    def is_hidden(self, wid):
+        try:
+            win = self.d.create_resource_object("window", wid)
+            v = self._prop(win, self.NET_WM_STATE, Xatom.ATOM)
+            return bool(v is not None and self.NET_WM_STATE_HIDDEN in list(v))
+        except Exception:
+            return False
+
+    def _send_to_root(self, wid, msg_type, data):
+        from Xlib.protocol import event as xevent
+        win = self.d.create_resource_object("window", wid)
+        ev = xevent.ClientMessage(window=win, client_type=msg_type,
+                                  data=(32, (data + [0] * 5)[:5]))
+        mask = X.SubstructureRedirectMask | X.SubstructureNotifyMask
+        self.root.send_event(ev, event_mask=mask)
+        self.d.flush()
+
+    def activate(self, wid):
+        self._send_to_root(wid, self.NET_ACTIVE_WINDOW, [2, X.CurrentTime])
+
+    def minimize(self, wid):
+        self._send_to_root(wid, self.WM_CHANGE_STATE, [3])  # IconicState = 3
+
+
+class Panel(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_name("nebula-panel")
+        self.set_type_hint(Gdk.WindowTypeHint.DOCK)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.stick()
+
+        self.ewmh = Ewmh()
+        self.task_buttons = {}  # wid -> Gtk.Button
+
+        screen = Gdk.Screen.get_default()
+        self.screen_width = screen.get_width()
+        self.set_default_size(self.screen_width, PANEL_HEIGHT)
+        self.set_size_request(self.screen_width, PANEL_HEIGHT)
+        self.move(0, 0)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        self.add(box)
+
+        apps = Gtk.Button(label="⬡ Приложения")
+        apps.get_style_context().add_class("apps-button")
+        apps.connect("clicked", self.on_apps)
+        box.pack_start(apps, False, False, 0)
+
+        self.taskbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        box.pack_start(self.taskbox, True, True, 6)
+
+        self.clock = Gtk.Label()
+        self.clock.get_style_context().add_class("clock")
+        box.pack_end(self.clock, False, False, 0)
+
+        power = Gtk.Button(label="⏻")
+        power.connect("clicked", self.on_power)
+        box.pack_end(power, False, False, 0)
+
+        settings = Gtk.Button(label="⚙")
+        settings.set_tooltip_text("Настройки Nebula")
+        settings.connect("clicked", lambda *_: self.launch("nebula-settings"))
+        box.pack_end(settings, False, False, 0)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.connect("realize", self.on_realize)
+        self.connect("destroy", Gtk.main_quit)
+
+        self.update_clock()
+        GLib.timeout_add_seconds(1, self.update_clock)
+        GLib.timeout_add(700, self.update_tasks)
+
+    # --- окно-док: резервируем место сверху -------------------------------
+    def on_realize(self, _w):
+        gdkwin = self.get_window()
+        # _NET_WM_STRUT_PARTIAL: left,right,top,bottom, затем координаты
+        strut = [0, 0, PANEL_HEIGHT, 0, 0, 0, 0, 0, 0, self.screen_width - 1, 0, 0]
+        Gdk.property_change(
+            gdkwin, Gdk.Atom.intern("_NET_WM_STRUT_PARTIAL", False),
+            Gdk.Atom.intern("CARDINAL", False), 32,
+            Gdk.PropMode.REPLACE, strut)
+        Gdk.property_change(
+            gdkwin, Gdk.Atom.intern("_NET_WM_STRUT", False),
+            Gdk.Atom.intern("CARDINAL", False), 32,
+            Gdk.PropMode.REPLACE, strut[:4])
+
+    # --- обработчики -------------------------------------------------------
+    def launch(self, cmd):
+        subprocess.Popen(cmd, shell=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def on_apps(self, _b):
+        self.launch("nebula-launcher")
+
+    def on_power(self, button):
+        menu = Gtk.Menu()
+        for label, cmd in (
+            ("Выйти из сеанса", "pkill -TERM nebula-wm"),
+            ("Перезагрузка", "systemctl reboot"),
+            ("Выключение", "systemctl poweroff"),
+        ):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _i, c=cmd: self.launch(c))
+            menu.append(item)
+        menu.show_all()
+        menu.popup_at_widget(button, Gdk.Gravity.SOUTH_EAST,
+                             Gdk.Gravity.NORTH_EAST, None)
+
+    def update_clock(self):
+        self.clock.set_text(time.strftime("%H:%M  %a %d %b"))
+        return True
+
+    # --- таскбар -----------------------------------------------------------
+    def on_task_clicked(self, _b, wid):
+        if self.ewmh.active_window() == wid and not self.ewmh.is_hidden(wid):
+            self.ewmh.minimize(wid)
+        else:
+            self.ewmh.activate(wid)
+
+    def update_tasks(self):
+        try:
+            wins = self.ewmh.client_list()
+            active = self.ewmh.active_window()
+        except Exception:
+            return True
+
+        own = self.get_window().get_xid() if self.get_window() else 0
+        wins = [w for w in wins if w != own]
+
+        # удаляем кнопки закрытых окон
+        for wid in list(self.task_buttons):
+            if wid not in wins:
+                self.task_buttons.pop(wid).destroy()
+
+        for wid in wins:
+            title = self.ewmh.window_title(wid)
+            if len(title) > 28:
+                title = title[:27] + "…"
+            hidden = self.ewmh.is_hidden(wid)
+            btn = self.task_buttons.get(wid)
+            if btn is None:
+                btn = Gtk.Button(label=title)
+                btn.set_tooltip_text(title)
+                btn.connect("clicked", self.on_task_clicked, wid)
+                self.taskbox.pack_start(btn, False, False, 0)
+                btn.show()
+                self.task_buttons[wid] = btn
+            elif btn.get_label() != title:
+                btn.set_label(title)
+                btn.set_tooltip_text(title)
+            ctx = btn.get_style_context()
+            if wid == active and not hidden:
+                ctx.add_class("task-active")
+            else:
+                ctx.remove_class("task-active")
+            if hidden:
+                ctx.add_class("task-hidden")
+            else:
+                ctx.remove_class("task-hidden")
+        return True
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    panel = Panel()
+    panel.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

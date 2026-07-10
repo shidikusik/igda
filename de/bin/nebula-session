@@ -1,0 +1,44 @@
+#!/bin/sh
+# nebula-session — запуск сеанса рабочей среды Nebula (Nebula OS).
+# Вызывается менеджером входа (LightDM) через /usr/share/xsessions/nebula.desktop
+# либо вручную: startx /usr/bin/nebula-session
+
+export XDG_CURRENT_DESKTOP=Nebula
+export XDG_SESSION_DESKTOP=nebula
+
+# Курсор и цвет фона до появления обоев
+xsetroot -cursor_name left_ptr -solid "#12141f" 2>/dev/null
+
+# Обои: выбранные пользователем либо стандартные
+WALLPAPER_FILE="$HOME/.config/nebula/wallpaper"
+DEFAULT_WALLPAPER="/usr/share/nebula/wallpapers/nebula-default.png"
+WALLPAPER="$DEFAULT_WALLPAPER"
+if [ -r "$WALLPAPER_FILE" ]; then
+    CHOSEN=$(head -n1 "$WALLPAPER_FILE")
+    [ -r "$CHOSEN" ] && WALLPAPER="$CHOSEN"
+fi
+if command -v feh >/dev/null 2>&1 && [ -r "$WALLPAPER" ]; then
+    feh --no-fehbg --bg-fill "$WALLPAPER" &
+fi
+
+# Панель (перезапускается, если упала)
+(
+    while :; do
+        nebula-panel
+        sleep 1
+    done
+) &
+PANEL_LOOP=$!
+
+# Апплет сети, если установлен
+command -v nm-applet >/dev/null 2>&1 && nm-applet &
+
+cleanup() {
+    kill "$PANEL_LOOP" 2>/dev/null
+    pkill -P "$PANEL_LOOP" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+# Оконный менеджер — главный процесс сеанса:
+# когда он завершается, заканчивается и сеанс.
+nebula-wm

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+# nebula-edit — текстовый редактор Nebula OS.
+# Подсветка синтаксиса (GtkSourceView, при наличии), поиск, номера строк.
+
+import os
+import signal
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+try:
+    gi.require_version("GtkSource", "4")
+    from gi.repository import GtkSource
+    HAVE_SOURCEVIEW = True
+except (ValueError, ImportError):
+    HAVE_SOURCEVIEW = False
+
+
+class EditorWindow(Gtk.Window):
+    def __init__(self, path=None):
+        super().__init__(title="Редактор")
+        self.set_default_size(900, 620)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.path = None
+        self.modified = False
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(vbox)
+        vbox.pack_start(self.build_toolbar(), False, False, 0)
+
+        if HAVE_SOURCEVIEW:
+            self.buffer = GtkSource.Buffer()
+            self.view = GtkSource.View(buffer=self.buffer)
+            self.view.set_show_line_numbers(True)
+            self.view.set_auto_indent(True)
+            self.view.set_tab_width(4)
+            self.view.set_insert_spaces_instead_of_tabs(True)
+            scheme = GtkSource.StyleSchemeManager.get_default() \
+                .get_scheme("oblivion")
+            if scheme:
+                self.buffer.set_style_scheme(scheme)
+        else:
+            self.buffer = Gtk.TextBuffer()
+            self.view = Gtk.TextView(buffer=self.buffer)
+        self.view.set_monospace(True)
+        self.buffer.connect("changed", self.on_changed)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(self.view)
+        vbox.pack_start(scroll, True, True, 0)
+
+        self.searchbar = self.build_searchbar()
+        vbox.pack_start(self.searchbar, False, False, 0)
+
+        self.statusbar = Gtk.Statusbar()
+        vbox.pack_end(self.statusbar, False, False, 0)
+
+        accel = Gtk.AccelGroup()
+        self.add_accel_group(accel)
+        for key, mod, cb in (
+            (Gdk.KEY_s, Gdk.ModifierType.CONTROL_MASK, self.on_save),
+            (Gdk.KEY_o, Gdk.ModifierType.CONTROL_MASK, self.on_open),
+            (Gdk.KEY_n, Gdk.ModifierType.CONTROL_MASK, self.on_new),
+            (Gdk.KEY_f, Gdk.ModifierType.CONTROL_MASK, self.on_find),
+        ):
+            accel.connect(key, mod, 0, lambda *a, cb=cb: cb(None) or True)
+
+        self.connect("destroy", Gtk.main_quit)
+        if path:
+            self.load_file(path)
+
+    def build_toolbar(self):
+        bar = Gtk.Box(spacing=4)
+        for icon, tip, cb in (
+            ("document-new", "Создать (Ctrl+N)", self.on_new),
+            ("document-open", "Открыть (Ctrl+O)", self.on_open),
+            ("document-save", "Сохранить (Ctrl+S)", self.on_save),
+            ("document-save-as", "Сохранить как…", self.on_save_as),
+            ("edit-find", "Найти (Ctrl+F)", self.on_find),
+        ):
+            b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            bar.pack_start(b, False, False, 0)
+        bar.set_margin_top(4)
+        bar.set_margin_bottom(4)
+        bar.set_margin_start(6)
+        return bar
+
+    def build_searchbar(self):
+        bar = Gtk.SearchBar()
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_width_chars(32)
+        self.search_entry.connect("activate", self.on_search_next)
+        self.search_entry.connect("search-changed", self.on_search_next)
+        bar.add(self.search_entry)
+        bar.connect_entry(self.search_entry)
+        return bar
+
+    # --- файл ------------------------------------------------------------------
+    def load_file(self, path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            self.status(f"Не удалось открыть: {e}")
+            return
+        self.buffer.set_text(text)
+        self.buffer.set_modified(False)
+        self.path = os.path.abspath(path)
+        self.modified = False
+        if HAVE_SOURCEVIEW:
+            manager = GtkSource.LanguageManager.get_default()
+            lang = manager.guess_language(path, None)
+            self.buffer.set_language(lang)
+        self.update_title()
+        self.status(f"Открыт {self.path}")
+
+    def save_to(self, path):
+        start, end = self.buffer.get_bounds()
+        text = self.buffer.get_text(start, end, False)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:
+            self.status(f"Не удалось сохранить: {e}")
+            return
+        self.path = os.path.abspath(path)
+        self.modified = False
+        self.update_title()
+        self.status(f"Сохранено: {self.path}")
+
+    def update_title(self):
+        name = os.path.basename(self.path) if self.path else "Без имени"
+        star = "• " if self.modified else ""
+        self.set_title(f"{star}{name} — Редактор")
+
+    def status(self, text):
+        ctx = self.statusbar.get_context_id("main")
+        self.statusbar.pop(ctx)
+        self.statusbar.push(ctx, text)
+
+    # --- обработчики -------------------------------------------------------------
+    def on_changed(self, _buf):
+        self.modified = True
+        self.update_title()
+
+    def on_new(self, _b):
+        self.buffer.set_text("")
+        self.path = None
+        self.modified = False
+        self.update_title()
+
+    def on_open(self, _b):
+        dialog = Gtk.FileChooserDialog(
+            title="Открыть файл", parent=self,
+            action=Gtk.FileChooserAction.OPEN)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                           Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        if dialog.run() == Gtk.ResponseType.OK:
+            self.load_file(dialog.get_filename())
+        dialog.destroy()
+
+    def on_save(self, _b):
+        if self.path:
+            self.save_to(self.path)
+        else:
+            self.on_save_as(None)
+
+    def on_save_as(self, _b):
+        dialog = Gtk.FileChooserDialog(
+            title="Сохранить как", parent=self,
+            action=Gtk.FileChooserAction.SAVE)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+                           Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        dialog.set_do_overwrite_confirmation(True)
+        if dialog.run() == Gtk.ResponseType.OK:
+            self.save_to(dialog.get_filename())
+        dialog.destroy()
+
+    def on_find(self, _b):
+        self.searchbar.set_search_mode(True)
+        self.search_entry.grab_focus()
+
+    def on_search_next(self, _entry):
+        text = self.search_entry.get_text()
+        if not text:
+            return
+        insert = self.buffer.get_iter_at_mark(self.buffer.get_insert())
+        found = insert.forward_search(text, 0, None)
+        if not found:
+            found = self.buffer.get_start_iter().forward_search(text, 0, None)
+        if found:
+            start, end = found
+            self.buffer.select_range(start, end)
+            self.view.scroll_to_iter(start, 0.2, False, 0, 0)
+            self.buffer.place_cursor(end)
+            self.status("")
+        else:
+            self.status(f"«{text}» не найдено")
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    win = EditorWindow(path)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

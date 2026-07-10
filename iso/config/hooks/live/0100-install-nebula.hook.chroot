@@ -1,0 +1,17 @@
+#!/bin/sh
+# Сборка и установка рабочей среды Nebula внутри chroot живой системы.
+# Исходники кладёт build.sh в /usr/src/igda (через includes.chroot).
+set -e
+
+echo "Nebula OS: сборка рабочей среды Nebula..."
+make -C /usr/src/igda clean install PREFIX=/usr
+
+# nebula-term становится терминалом по умолчанию
+update-alternatives --install /usr/bin/x-terminal-emulator \
+    x-terminal-emulator /usr/bin/nebula-term 60
+
+# Обновляем кэш ярлыков приложений
+command -v update-desktop-database >/dev/null 2>&1 && \
+    update-desktop-database /usr/share/applications || true
+
+echo "Nebula OS: рабочая среда Nebula установлена."
